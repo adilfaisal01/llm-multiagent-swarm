@@ -1,0 +1,283 @@
+# System One preflight router — architecture
+
+> **Design proposal, 2026-11-30. Not implemented.**
+> The executable plan is the `systemone-preflight-router` todo ledger (8 dated
+> items); verification commands and file-level checks live there, not here.
+> Step 1 must append the verified cloud tag and one real two-question response
+> to this file before it is complete.
+
+## The idea in one line
+
+A coffee shop with a small fixed menu. Clef picks the **recipe** (skill/tools)
+from a few fixed work types and **scores difficulty** (batch size = N workers).
+One `/v1/systemone` call, no LLM before the workers. A front-of-house LLM then
+briefs exactly N workers from the frozen recipe.
+
+**Transport note:** System One models use Ollama's `/v1/systemone`, **not**
+`/v1/chat/completions`. The request is `{model, state, questions}`; there are no
+messages, tools, streaming, or generation controls. `swarm/llm.py::call_llm`
+cannot serve it — hence the separate stdlib client `swarm/systemone.py`.
+
+## Cast
+
+| Coffee shop | In the repo |
+| --- | --- |
+| Small fixed menu | `WORK_MENU` in `swarm/router.py` — a few recipe templates |
+| Customer's order | `goal`, sent as `state` |
+| Cashier (Clef) | one `choice` + one `score` question |
+| Recipe card | the frozen `WorkPlan` template |
+| Batch size | `N`, from difficulty |
+| Front-of-house ("alright, this is your work") | `compose_strategies()` — LLM writes strategies only |
+| Baristas | the N workers |
+| Receipt | `output.md` / `--report` with the work-set section |
+
+## Overview
+
+```text
+  GOAL (state) ──────────────┐
+                             ▼
+  WORK_MENU ──criteria──► ┌──────────────────────────────────────────┐
+  fixed recipes          │  /v1/systemone  ·  clef:27b-cloud          │
+                         │  ONE call, TWO typed questions:             │
+                         │    choice → work_type  (which recipe)       │
+                         │    score  → difficulty (0..4, not int)      │
+                         └──────────────────┬─────────────────────────┘
+                                            ▼
+                         ┌──────────────────────────────────────────┐
+                         │  WorkPlan                                │
+                         │    recipe ....... FIXED (by the task)     │
+                         │    N ............ DYNAMIC (difficulty)    │
+                         │    clamp(round(score)+1, n_min..n_max)    │
+                         └───┬──────────────┬──────────────┬────────┘
+                             │              │              │
+                             ▼              ▼              ▼
+                  compose_briefing  compose_strategies  preflight_done
+                  first N angles    LLM, front-of-house  TUI / MCP
+                             │      "here's your work"
+                             └──────┬───────┘
+                                    ▼
+                        ┌───────────────────────────┐
+                        │ N workers                 │
+                        │ parallel | pipeline       │
+                        └───────────┬───────────────┘
+                                    ▼
+        scratchpad → dedup + credibility → synthesis → output.md / --report
+```
+
+## Stage 1 — Decide (one HTTP call)
+
+```mermaid
+flowchart TB
+    G["Goal<br/>state"]:::input
+    M["WORK_MENU<br/>fixed recipes"]:::store
+    R["swarm/router.py<br/>build 2 typed questions"]:::step
+    S["swarm/systemone.py<br/>POST /v1/systemone"]:::api
+    A["answers<br/>choice + score + confidence"]:::step
+    P["WorkPlan<br/>recipe + N + goal"]:::focal
+
+    G --> R
+    M --> R
+    R -->|2 questions| S
+    S --> A
+    A --> P
+
+    classDef input fill:#e8f0fe,stroke:#4a72c4,color:#2d3142;
+    classDef store fill:#f3eef8,stroke:#8b6fb0,color:#2d3142;
+    classDef step fill:#eef1f6,stroke:#8892a6,color:#2d3142;
+    classDef api fill:#e6f4f1,stroke:#3e8f80,color:#2d3142;
+    classDef focal fill:#fde9e2,stroke:#bf4520,color:#2d3142;
+```
+
+## Stage 2 — Compose, execute, deliver
+
+```mermaid
+flowchart TB
+    P["WorkPlan<br/>recipe FIXED + N DYNAMIC"]:::focal
+    B["compose_briefing<br/>first N angles"]:::step
+    F["compose_strategies · LLM<br/>here's your work"]:::step
+    W["N workers<br/>parallel or pipeline"]:::step
+    E["preflight_done<br/>TUI / MCP"]:::step
+    SP["scratchpad<br/>dedup + credibility"]:::store
+    SY["synthesis<br/>numbered citations + Sources"]:::step
+    O["output.md / --report<br/>work-set briefing"]:::focal
+
+    P --> B
+    B --> W
+    P --> F
+    F --> W
+    P --> E
+    W --> SP
+    SP --> SY
+    SY --> O
+    P -.->|recipe + N| SY
+
+    classDef store fill:#f3eef8,stroke:#8b6fb0,color:#2d3142;
+    classDef step fill:#eef1f6,stroke:#8892a6,color:#2d3142;
+    classDef focal fill:#fde9e2,stroke:#bf4520,color:#2d3142;
+```
+
+## The decision contract
+
+| Question | Type | Input | Output | WorkPlan field |
+| --- | --- | --- | --- | --- |
+| `work_type` | `choice` | `criteria` = recipe names → descriptions | `choice`, `probabilities`, `confidence` | `recipe` (frozen) |
+| `difficulty` | `score` | 5 ordered criteria (the existing 1–5 rubric from `swarm/complexity.py`) | `score` 0..4, `legend`, `probabilities`, `confidence` | `N` (dynamic) |
+
+`score` is a probability-weighted average over criterion indices, **not** an
+integer and not normalized to 0–1. Round it, map 0..4 → 1..5, then clamp into
+the recipe's `n_min`/`n_max`. Answers are scored independently against the same
+`state`; they are not chained.
+
+## Fixed / dynamic / removed
+
+| | What | Where |
+| --- | --- | --- |
+| **FIXED** by the task | skill, tools, team pool, mode, `depends_on`, `research_mode`, `answer_type`, ordered 5-angle pool | recipe in `WORK_MENU` |
+| **DYNAMIC** by difficulty | `num_workers` (N) | `score` → clamp(`n_min`, `n_max`) |
+| **REMOVED** | `estimate_complexity()` LLM call, `analyze_question()` decision-making | `swarm/complexity.py`, `runner.py` `--auto` branch |
+| **RETAINED, narrowed** | LLM preflight → strategies only (`search_plan`, `verification_hint`) | `compose_strategies()` |
+
+A wrong difficulty judgment can change **how many** workers run, but never
+**which tools** they get. That is the point of freezing the recipe.
+
+## Before → after
+
+| | Today | With the router |
+| --- | --- | --- |
+| Pre-worker LLM calls | 2 (`estimate_complexity` + `analyze_question`) | 0 — one `/v1/systemone` call |
+| Skill / tools | LLM picks per worker; `--skill` overrides | fixed by recipe |
+| Worker count | `--workers`, `--auto` LLM, or team size | difficulty score clamped to recipe range |
+| Plan artifact | none — free-form `strategies` dict | one `WorkPlan`, source of truth |
+| LLM's job | classify + assign + write strategies | write strategies only |
+| Auditability | "the LLM decided" | "recipe X ordered, difficulty → N" |
+
+## Still open
+
+- **Menu contents and `n_min`/`n_max` defaults** — proposed in step 3 of the
+  ledger (quick-lookup, standard-research, fact-check, code-review,
+  data-pipeline, debate, house-blend). Not yet confirmed.
+- **`confidence` is distribution concentration** (`1 - H(p)/ln(N)`), not
+  calibrated correctness. Telemetry only; must not become an automatic
+  LLM-fallback gate. **Observed:** a `code_review` goal scored recipe
+  confidence 0.9614 while difficulty confidence was only 0.1544 — the recipe
+  was certain and the difficulty genuinely ambiguous, which is exactly why
+  confidence must not drive a fallback.
+- **Cloud preconditions (now verified on this box, see below):** Ollama
+  >= 0.40.5 for cloud System One models (>= 0.35.0 local), paid plan / usage
+  credits, 65,536-token context, 13 MiB request, 64 questions max. 401/402 are
+  real failure modes.
+- No low-confidence fallback path was chosen; this is a single-path design.
+
+## Verified: `/v1/systemone` on this box (2026-11-30)
+
+Probed with throwaway scripts before writing any code. Everything the router
+needs works.
+
+**Environment:** Ollama `0.40.17`, daemon at `127.0.0.1:11434`, tag
+`clef:27b-cloud` (alias `clef:cloud` returns identical results). Endpoint is
+`http://localhost:11434/v1/systemone`. Latency **0.27–0.41 s** per call.
+
+**Both axes move independently** (the whole design depends on this):
+
+| Goal | `work_type` (confidence) | `difficulty` score → 1-5 | diff. conf. |
+| --- | --- | --- | --- |
+| What is the capital of France? | `quick_lookup` (0.84) | 0.030 → **1** | 0.97 |
+| Impact of quantum computing on cryptography | `standard_research` (0.48) | 2.100 → **3** | 0.70 |
+| Review a Python file for bugs/security/style | `code_review` (0.96) | 2.015 → **3** | 0.15 |
+| Is the industrial revolution a disaster for humanity? | `debate` (0.51) | 2.965 → **4** | 0.70 |
+| Philosophical implications of machine consciousness? | `debate` (0.28) | 3.912 → **5** | 0.84 |
+
+Difficulty spans the full 1–5 range and tracks the rubric. Recipe selection is
+decisive for clear tasks and appropriately uncertain for the philosophy goal
+(`debate` 0.465 vs `standard_research` 0.393) — the one genuinely ambiguous
+case.
+
+**One real response** (France, verbatim shape):
+
+```json
+{
+  "answers": {
+    "work_type": {
+      "type": "choice", "choice": "quick_lookup",
+      "probabilities": {"quick_lookup": 0.9274, "fact_check": 0.037, "house_blend": 0.0149, "...": 0.0},
+      "confidence": 0.8388
+    },
+    "difficulty": {
+      "type": "score", "score": 0.0295,
+      "legend": {"0": "Simple fact lookup ...", "4": "Deep philosophical ..."},
+      "probabilities": {"0": 0.987, "1": 0.0039, "2": 0.0038, "3": 0.003, "4": 0.0022},
+      "confidence": 0.9678
+    }
+  },
+  "usage": {"input_tokens": 536, "output_tokens": 0}
+}
+```
+
+### Gotchas the client must handle
+
+1. **`score` is fractional, never an integer.** `round(score) + 1` maps 0..4 →
+   1..5, but Python's `round()` is banker's rounding (`round(2.5) == 2`,
+   `round(3.5) == 4`), so midpoints flip inconsistently. Use
+   `math.floor(score + 0.5) + 1`.
+2. **`usage.output_tokens` is always `0`.** Scoring happens internally, so a
+   router call costs input tokens only (~535 per call). Do not divide by output
+   tokens in cost math.
+3. **`state` may be an object, not just a string.** Passing
+   `{goal, file, code}` worked and still routed correctly (`code_review`,
+   difficulty 1.49) — the router can show Clef the actual code/file names.
+4. **`base_url` already ends in `/v1`** (`swarm_config.json`:
+   `http://localhost:11434/v1`). Append `/systemone`, not `/v1/systemone`.
+   Normalize defensively if a user sets a bare host.
+5. **Error shape is HTTP 400/404 with `{"error": "... (ref: <uuid>)"}`** —
+   e.g. `score criteria must contain 2–10 levels`, `choice criteria must
+   contain 2–255 options`, `model 'x' not found`. Surface `error` verbatim; the
+   `ref` is useful for Ollama support.
+6. **Criteria limits are hard:** `score` 2–10 levels (5 is right for the rubric),
+   `choice` 2–255 options (7 menu items is fine).
+
+## Decided: the delivery contract
+
+Both diagrams above end in `output.md / --report`, but the menu mixes research
+recipes with code recipes. The gap they expose: `__main__.py` unconditionally
+calls `save_report()` / `save_markdown()`, `prompts/synthesis.md` always asks for
+`[N]` citations against a "Numbered Sources" list, and `orchestrator.py` always
+runs `score_sources()` plus the AI credibility judge — for every recipe. There
+is no git / worktree / PR machinery anywhere in `swarm/`; the code tools are
+read-only, and `code-review-swarm/SKILL.md` documents a prioritized review the
+pipeline never produces.
+
+**Decisions (2026-11-30):**
+
+1. **A code recipe delivers prioritized findings** — a SEV1-SEV4 style review
+   table as `.md` / JSON. No new tools, no git writes. `code-review` is a
+   *review* recipe, not a *change* recipe. The worktree / PR idea is parked as a
+   future `code-change` recipe that would **emit a work order** (`plan.md` +
+   patch + `git worktree add` commands + PR body) and never execute it.
+2. **The contract lives in the recipe as a default hint.** The result dict
+   stays the canonical primitive; `artifact` and `synthesis_shape` are defaults
+   on each recipe and renderers are pluggable (`--format` / consumer override).
+   Git isolation can be rewritten later without touching the router.
+3. **Synthesis and citations are per-recipe.** Each recipe declares
+   `synthesis_shape` (`cited_answer` / `prioritized_review` / `none`) and whether
+   `score_sources()`, the AI credibility judge, `[N]` citations and `## Sources`
+   run. This fixes the `code-review-swarm` intent/implementation mismatch.
+
+Proposed defaults (the menu itself is still unconfirmed — see step 3):
+
+| Recipe | `artifact` hint | `synthesis_shape` | credibility / citations |
+| --- | --- | --- | --- |
+| quick-lookup, standard-research, fact-check, debate, house-blend | `research_md` | `cited_answer` | on |
+| data-pipeline | `analysis_md` | `cited_answer` | on |
+| code-review | `review_findings` | `prioritized_review` | **off** |
+| code-change (deferred) | `worktree_spec` | `change_plan` | **off** — spec emitted, never executed |
+
+Delivery becomes a **second deterministic router**: an emitter registry keyed on
+`plan.artifact`, symmetric with the Clef router at the front — decide → work →
+deliver. The swarm never commits, pushes, or opens a PR; that is the standing
+git protocol.
+
+## Sources
+
+- https://ollama.com/library/clef — 27B Cloudflare decision model, fine-tuned from Qwen3.8-27B; tags `clef:27b-cloud`, `clef:cloud`
+- https://ollama.com/library/clef-flash — 9B, ~5× faster latency-critical alternative
+- https://docs.ollama.com/api/systemone.md — System One OpenAPI spec (`choice`, `noul`, `score`; response `answers` + `usage`)
