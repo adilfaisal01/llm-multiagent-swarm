@@ -272,6 +272,31 @@ def omit_by_default() -> bool:
         return True
 
 
+def known_models() -> dict[str, dict]:
+    """Every declared model, keyed by tag — the catalog the swarm can enumerate.
+
+    This is what makes ``models.toml`` a source of truth rather than a comment:
+    a row here is a model the swarm knows about, and adding one is the whole
+    recipe for making a model available.
+    """
+    return dict(load_registry()["models"])
+
+
+def is_known(tag: str) -> bool:
+    """True when ``tag`` has a declared row. Unknown tags are legal, not errors."""
+    return model_row(tag) is not None
+
+
+def provider_for(tag: str) -> str | None:
+    """Declared provider for ``tag`` (``ollama``, ``openai``, ...), or ``None``.
+
+    Used by ``swarm.providers`` so a bare tag routes to the right endpoint. An
+    explicit ``provider/name`` prefix still wins over this.
+    """
+    row = model_row(tag)
+    return row["provider"] if row else None
+
+
 def cost_rates(tag: str) -> dict | None:
     """``{input_per_1k, output_per_1k}`` for ``tag``, or ``None`` if all zero."""
     row = model_row(tag)

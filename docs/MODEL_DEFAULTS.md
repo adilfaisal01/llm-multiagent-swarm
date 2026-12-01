@@ -205,15 +205,59 @@ Validation contract — enforced by the loader, so a typo fails at startup:
 `FAIL ON`: unknown keys, wrong types, empty tag, negative numbers, a duplicate
 tag, or a `requires_max_tokens = true` row with no `max_output`.
 
-### What happens to the old machinery
+### Adding a model
 
-| Today | After |
+One file, one row — no Python and no `swarm_config.json` alias required:
+
+```toml
+[models."gpt-4o-mini"]
+provider = "openai"          # who serves it; this is what drives routing
+max_output = 16384           # optional; omit when unknown or unbounded
+context_length = 128000      # optional
+input_per_1k = 0.15          # optional; 0 keeps estimated_cost_usd at 0
+output_per_1k = 0.60
+capabilities = ["tools", "streaming"]
+```
+
+What that row buys, all verified:
+
+| Capability | How it works |
 | --- | --- |
-| `SAFETY_CAP` / `DEFAULT_MAX_OUTPUT` | retired from the default path |
-| `clamp_max_tokens()` | applies **only** to an explicit budget, not `None` |
-| `MODEL_MAX_OUTPUT` | rows become `[models.*].max_output` in TOML |
-| `_learned_ceiling` / `_record_ceiling` | keep as an in-memory cache for explicit-budget calls only; under omit-by-default they never fire |
-| stale docstring (32768) + `test_llm.py:174` | corrected in #17 |
+| **Routable by its bare tag** | `providers._split_tag` takes `provider` from this row, so `--model gpt-4o-mini` reaches the right endpoint without a `provider/` prefix |
+| **Visible to the swarm** | `model_registry.known_models()` / `is_known()` / `provider_for()` |
+| **Budget clamped to its ceiling** | `clamp_max_tokens` reads `max_output` from this row |
+| **No JSON edit needed** | the tag is not required in `swarm_config.json` `models`; aliases stay optional sugar for the team |
+
+One prerequisite: routing needs a `providers.<provider>` block in
+`swarm_config.json` for the base URL and API-key env var — the row names the
+provider, it does not carry credentials. An explicit `provider/name` prefix in a
+tag always wins over the row, so `ollama/gpt-4o-mini` still goes to Ollama.
+
+A tag with **no** row is still legal: it resolves to `ollama` and omits
+`max_tokens`, exactly as before.
+
+### What happened to the old machinery
+
+All of it is **gone**, not merely deprecated — the ceiling now has exactly one
+owner, so a stale copy cannot drift back.
+
+| Before | Now |
+| --- | --- |
+| `SAFETY_CAP` / `DEFAULT_MAX_OUTPUT` constants | **deleted**; omission is the default |
+| `MODEL_MAX_OUTPUT` dict in `llm.py` | **deleted**; the rows live in `models.toml` with identical values (verified row-for-row before deleting) |
+| `_learned_ceiling()` / `_record_ceiling()` | **deleted**; they existed to cache a ceiling parsed out of a 400 |
+| 400 self-heal that clamped to the discovered ceiling | **rewritten**: on a 400 mentioning `max_tokens`, the key is dropped and the call retried once. Recovery now uses omission rather than remembering a magic number |
+| `clamp_max_tokens()` | survives, and reads **only** `models.toml`; applies **only** to an explicit budget |
+| stale docstring (32768) + `test_llm.py:174` | still pending in #17 (test surface locked) |
+
+`rg -n 'MODEL_MAX_OUTPUT|SAFETY_CAP|DEFAULT_MAX_OUTPUT|_learned_ceiling|_record_ceiling' swarm/`
+now returns nothing.
+
+Verified after removal: an unknown tag with no budget still omits the key; an
+explicit budget on `deepseek-v4-pro` still clamps `999999 -> 65536` through the
+TOML row; a simulated 400 mentioning `max_tokens` makes exactly two attempts
+(first carrying the budget, second with the key absent) and succeeds; a 400
+mentioning something else retries **zero** extra times.
 
 ## TOML, not YAML
 
@@ -232,12 +276,14 @@ tag, or a `requires_max_tokens = true` row with no `max_output`.
    **still needs adding** — this step was blocked by the write surface, not by
    design. Until it is added, an installed wheel has no registry, and
    `load_registry()` deliberately degrades: it prints an INFO line, returns the
-   empty registry and falls back to `MODEL_MAX_OUTPUT` for explicit-budget
-   clamping. Verified by simulating a missing file — no crash, no behaviour
-   change beyond "every model is unlisted".
-2. `tomllib` is **read-only**. `_record_ceiling` (learned ceilings) must stay in
-   memory or go to the existing SQLite cache — do not try to write back TOML
-   without `tomli-w`.
+   empty registry. There is **no longer an in-code fallback table** —
+   `MODEL_MAX_OUTPUT` was deleted — so a wheel without the TOML simply treats
+   every model as unlisted. Verified by simulating a missing file: no crash,
+   and every call omits `max_tokens`. The real fix is still adding the
+   package-data line.
+2. `tomllib` is **read-only**, and there is no longer anywhere to write a
+   learned ceiling: `_record_ceiling` was removed with the table it mutated. A
+   ceiling is recorded only by measuring it and editing `models.toml`.
 3. Both transports must change: `_call_native` **and** `_call_via_litellm`.
    LiteLLM's behavior with `max_tokens` omitted is unverified here.
 4. Some providers (notably Anthropic's native Messages API) **require**

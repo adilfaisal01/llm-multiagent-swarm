@@ -20,6 +20,7 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import random
 import time
@@ -32,28 +33,17 @@ from typing import Literal, overload
 from . import model_registry
 from .providers import resolve_endpoint, should_use_litellm
 
-# Per-model output ceilings, measured by probing each tag with /v1 at
-# 131072 then 262144 and reading the API's own rejection message.
-# A cap ABOVE a model's ceiling is not a soft failure: the request returns
-# HTTP 400 and the call produces NOTHING. deepseek-v4-pro is both Ash's model
-# and the synthesis model, so a flat 131072 broke every run outright.
+# Output ceilings are NOT declared here. They live in ``swarm/models.toml`` and
+# are read by ``swarm.model_registry`` — one owner per fact.
 #
-# These are CEILINGS, consulted only to clamp an explicit budget. They are no
-# longer a default: callers that do not state a budget omit the key entirely
-# (see ``max_tokens_param``) and the server applies the model's own default.
-# A model absent from this table is therefore NOT a problem.
-MODEL_MAX_OUTPUT = {
-    "deepseek-v4-pro:cloud": 65536,
-    "nemotron-3-super:cloud": 65536,
-    "mimo-v2.6-pro:cloud": 131072,
-    "mimo-v2.6-flash:cloud": 131072,
-    "glm-5.2:cloud": 131072,
-    "minimax-m3:cloud": 131072,
-    "gpt-oss:120b-cloud": 131072,
-    # Measured to accept 262144 without complaint: gemma4:31b-cloud,
-    # deepseek-v4.1-flash:cloud, glm-5.3-flash:cloud, kimi-k2.6:cloud,
-    # kimi-k3:cloud -> they have no known ceiling and need no row.
-}
+# A cap ABOVE a model's real ceiling is not a soft failure: the request returns
+# HTTP 400 and the call produces NOTHING. That is why a ceiling is only ever
+# recorded from a measurement, never guessed, and why the default is to omit
+# the key entirely rather than send a number.
+#
+# ``clamp_max_tokens`` exists for the one remaining case: a caller that states a
+# genuine budget (``complexity.py`` asking for one digit) gets it trimmed to the
+# model's recorded ceiling.
 
 
 def clamp_max_tokens(model: str, max_tokens: int) -> int:
@@ -64,14 +54,12 @@ def clamp_max_tokens(model: str, max_tokens: int) -> int:
     by sending a guessed number — see ``max_tokens_param``. A model with no
     known ceiling is left alone rather than guessed at.
 
-    The ceiling comes from ``swarm/models.toml`` first, falling back to the
-    legacy ``MODEL_MAX_OUTPUT`` table so a wheel shipped without the TOML still
-    behaves correctly.
+    The ceiling is read from ``swarm/models.toml`` via ``model_registry`` —
+    there is no in-code fallback table, so a model's ceiling has exactly one
+    owner.
     """
     requested = int(max_tokens)
     ceiling = model_registry.max_output(model)
-    if ceiling is None:
-        ceiling = MODEL_MAX_OUTPUT.get(model)
     if ceiling is None:
         return requested
     return min(requested, ceiling)
@@ -109,19 +97,6 @@ def max_tokens_param(model: str, max_tokens: int | None) -> dict:
                 return {"max_tokens": required}
         return {}
     return {"max_tokens": clamp_max_tokens(model, max_tokens)}
-
-
-def _learned_ceiling(msg: str):
-    """Extract the ceiling from a 400 like 'exceeds ... maximum output tokens (65536)'."""
-    import re as _re
-    m = _re.search(r"maximum output tokens \((\d+)\)", msg or "")
-    return int(m.group(1)) if m else None
-
-
-def _record_ceiling(model: str, ceiling: int) -> None:
-    """Cache a discovered ceiling so later calls clamp before asking."""
-    if ceiling and model not in MODEL_MAX_OUTPUT:
-        MODEL_MAX_OUTPUT[model] = ceiling
 
 
 @dataclass
@@ -374,6 +349,7 @@ def _call_native(
     data = json.dumps(payload).encode()
     url = f"{base_url.rstrip('/')}/chat/completions"
     last_exc: Exception | None = None
+    healed = False
     start = time.time()
 
     for attempt in range(1, policy["max_attempts"] + 1):
@@ -399,22 +375,25 @@ def _call_native(
                 return text
         except Exception as e:
             last_exc = e
-            # Self-heal: a max_tokens above the model's ceiling is a hard 400.
-            # Read the ceiling out of the message, cache it, clamp and retry,
-            # so a model missing from MODEL_MAX_OUTPUT needs no table update.
-            ceiling = None
-            if isinstance(e, urllib.error.HTTPError) and e.code == 400:
-                try:
-                    body = e.read().decode()
-                except Exception:
-                    body = ""
-                ceiling = _learned_ceiling(body)
-            if ceiling and payload.get("max_tokens", 0) > ceiling:
-                _record_ceiling(model, ceiling)
-                payload["max_tokens"] = ceiling
-                data = json.dumps(payload).encode()
-                if attempt < policy["max_attempts"]:
-                    continue
+            # Recover from a rejected budget by OMITTING it. A 400 on a request
+            # that carries max_tokens almost always means "budget above this
+            # model's ceiling", and omission is the primitive now: drop the key
+            # and retry once, instead of caching a magic number in a table.
+            if (
+                isinstance(e, urllib.error.HTTPError)
+                and e.code == 400
+                and "max_tokens" in payload
+                and not healed
+            ):
+                detail = ""
+                with contextlib.suppress(Exception):
+                    detail = e.read().decode()
+                if "max_tokens" in detail or "maximum output tokens" in detail:
+                    healed = True
+                    payload.pop("max_tokens", None)
+                    data = json.dumps(payload).encode()
+                    if attempt < policy["max_attempts"]:
+                        continue
             if not _should_retry(e):
                 break
             if attempt < policy["max_attempts"]:

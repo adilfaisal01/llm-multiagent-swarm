@@ -157,11 +157,13 @@ Live verification (5 plans, `deepseek-v4.1-flash:cloud`): 2/2, 3/3, 4/4, 5/5,
 `max_tokens=2048` truncated a **3-worker** batch mid-string inside Worker 3's
 `search_plan`, producing invalid JSON — which `_extract_json` rejected, so the
 run fell back to generic briefs *after paying for the call*. Raising to 4096
-still truncated a **5-worker** batch. The fix was threefold: `max_tokens=8192`
-(the model inherits `SAFETY_CAP`), a brevity rule in the prompt (~60 words per
-plan), and a `_salvage_strategies()` last resort that recovers every **complete**
-flat entry from a truncated reply. Result: 5/5 refined, and total tokens for the
-five-run sweep dropped from 4771 to 2132 for the 5-worker case alone.
+still truncated a **5-worker** batch. The fix was threefold: **omit
+`max_tokens` entirely** (a budget is a guess; the server's own default applies,
+measured at 6115 tokens with `finish_reason: "stop"`), a brevity rule in the
+prompt (~60 words per plan), and a `_salvage_strategies()` last resort that
+recovers every **complete** flat entry from a truncated reply. Result: 5/5
+refined, and total tokens for the five-run sweep dropped from 4771 to 2132 for
+the 5-worker case alone.
 
 ## Fixed / dynamic / removed
 
