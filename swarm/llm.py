@@ -29,6 +29,7 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Literal, overload
 
+from . import model_registry
 from .providers import resolve_endpoint, should_use_litellm
 
 # Per-model output ceilings, measured by probing each tag with /v1 at
@@ -62,9 +63,15 @@ def clamp_max_tokens(model: str, max_tokens: int) -> int:
     one digit). "Let the model decide" is expressed by OMITTING the key, never
     by sending a guessed number — see ``max_tokens_param``. A model with no
     known ceiling is left alone rather than guessed at.
+
+    The ceiling comes from ``swarm/models.toml`` first, falling back to the
+    legacy ``MODEL_MAX_OUTPUT`` table so a wheel shipped without the TOML still
+    behaves correctly.
     """
     requested = int(max_tokens)
-    ceiling = MODEL_MAX_OUTPUT.get(model)
+    ceiling = model_registry.max_output(model)
+    if ceiling is None:
+        ceiling = MODEL_MAX_OUTPUT.get(model)
     if ceiling is None:
         return requested
     return min(requested, ceiling)
@@ -83,6 +90,11 @@ def max_tokens_param(model: str, max_tokens: int | None) -> dict:
     An explicit value is a real budget and is clamped to the model's known
     ceiling when one exists.
 
+    A provider that *requires* the key (Anthropic's native Messages API, for
+    one) declares ``requires_max_tokens = true`` plus a ``max_output`` in
+    ``models.toml``; that row is the only case where an unspecified budget
+    still sends a number.
+
     Args:
         model: API model tag, as sent on the wire.
         max_tokens: Explicit budget, or ``None`` to defer to the server.
@@ -91,6 +103,10 @@ def max_tokens_param(model: str, max_tokens: int | None) -> dict:
         ``{}`` when the key must be omitted, else ``{"max_tokens": n}``.
     """
     if max_tokens is None:
+        if model_registry.requires_max_tokens(model):
+            required = model_registry.max_output(model)
+            if required:
+                return {"max_tokens": required}
         return {}
     return {"max_tokens": clamp_max_tokens(model, max_tokens)}
 

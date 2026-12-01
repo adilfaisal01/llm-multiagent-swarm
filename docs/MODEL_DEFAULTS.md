@@ -1,6 +1,9 @@
 # Model defaults & the `max_tokens` problem — ADR
 
-> **Status: DECIDED 2026-11-30. Not implemented.**
+> **Status: IMPLEMENTED 2026-11-30** (omit path + registry). One packaging step
+> remains blocked: `pyproject.toml` is outside this mode's write surface, so
+> `models.toml` is not yet in `package-data` (see Gotcha 1 — the loader degrades
+> safely until it is).
 > Plan ledger: `model-defaults-registry` (#13–#17). This file is a design note,
 > not a ledger — the dated steps and their checks live in the todo list.
 >
@@ -9,8 +12,26 @@
 > becomes the primitive, with a declarative `swarm/models.toml` as optional
 > composition. (2) **Validate at load, else omit** — a new row is checked
 > against a typed schema and fails fast on a typo; an unknown tag has no row
-> and simply omits the key, so no guess is ever needed.
-> One open question remains: registry **scope** (narrow vs broad), #14.
+> and simply omits the key, so no guess is ever needed. (3) **Narrow scope** —
+> the registry owns model fact only; aliases, team and providers stay in JSON.
+
+## What shipped
+
+| Piece | Where |
+| --- | --- |
+| `max_tokens_param()` — the omit/budget/ceiling seam | `swarm/llm.py` |
+| Both transports use it | `_call_native`, `_call_via_litellm` |
+| Registry | `swarm/models.toml` (12 rows) |
+| Loader + schema validation | `swarm/model_registry.py` |
+| Guessed budgets removed from 5 callers | briefing, preflight, credibility, worker, vision |
+| Legitimate budget kept | `complexity.py` (`max_tokens=200`) |
+| Retired | `SAFETY_CAP`, `DEFAULT_MAX_OUTPUT` |
+
+`rg -n max_tokens swarm/ | grep -v llm.py` returns exactly one line — the 200 in
+`complexity.py`. Every other long-answer call now omits the key.
+
+Live, after the change: 5 plans refined 2/2, 3/3, 4/4, 5/5, 5/5 with **no cap at
+all**, and token use fell further (5-worker standard 2132 → 1565).
 
 ## The question
 
@@ -207,8 +228,13 @@ tag, or a `requires_max_tokens = true` row with no `max_output`.
 ## Gotchas for whoever implements it
 
 1. `[tool.setuptools.package-data]` in `pyproject.toml` currently lists only
-   `prompts/*.md`, `skills/*/SKILL.md`, `skills/*/team.json`. A `swarm/models.toml`
-   **must be added** or installed wheels will not ship it.
+   `prompts/*.md`, `skills/*/SKILL.md`, `skills/*/team.json`. `models.toml`
+   **still needs adding** — this step was blocked by the write surface, not by
+   design. Until it is added, an installed wheel has no registry, and
+   `load_registry()` deliberately degrades: it prints an INFO line, returns the
+   empty registry and falls back to `MODEL_MAX_OUTPUT` for explicit-budget
+   clamping. Verified by simulating a missing file — no crash, no behaviour
+   change beyond "every model is unlisted".
 2. `tomllib` is **read-only**. `_record_ceiling` (learned ceilings) must stay in
    memory or go to the existing SQLite cache — do not try to write back TOML
    without `tomli-w`.
