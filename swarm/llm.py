@@ -27,18 +27,20 @@ import urllib.error
 import urllib.request
 import warnings
 from dataclasses import dataclass, field
+from typing import Literal, overload
 
 from .providers import resolve_endpoint, should_use_litellm
-
-# Raised 32768 -> 131072 (Oct 31 2026). A bigger cap lets long reports and
-# reasoning-heavy answers finish instead of being cut at 32k.
-SAFETY_CAP = 131072
 
 # Per-model output ceilings, measured by probing each tag with /v1 at
 # 131072 then 262144 and reading the API's own rejection message.
 # A cap ABOVE a model's ceiling is not a soft failure: the request returns
 # HTTP 400 and the call produces NOTHING. deepseek-v4-pro is both Ash's model
 # and the synthesis model, so a flat 131072 broke every run outright.
+#
+# These are CEILINGS, consulted only to clamp an explicit budget. They are no
+# longer a default: callers that do not state a budget omit the key entirely
+# (see ``max_tokens_param``) and the server applies the model's own default.
+# A model absent from this table is therefore NOT a problem.
 MODEL_MAX_OUTPUT = {
     "deepseek-v4-pro:cloud": 65536,
     "nemotron-3-super:cloud": 65536,
@@ -47,24 +49,50 @@ MODEL_MAX_OUTPUT = {
     "glm-5.2:cloud": 131072,
     "minimax-m3:cloud": 131072,
     "gpt-oss:120b-cloud": 131072,
-    # Verified to accept 262144 without complaint: gemma4:31b-cloud,
+    # Measured to accept 262144 without complaint: gemma4:31b-cloud,
     # deepseek-v4.1-flash:cloud, glm-5.3-flash:cloud, kimi-k2.6:cloud,
-    # kimi-k3:cloud -> they simply inherit SAFETY_CAP.
+    # kimi-k3:cloud -> they have no known ceiling and need no row.
 }
-# Models not in the table get SAFETY_CAP. If one still rejects it, the 400
-# self-heal below clamps to whatever ceiling the API reports and retries.
-DEFAULT_MAX_OUTPUT = SAFETY_CAP
 
 
-def clamp_max_tokens(model: str, max_tokens: int | None) -> int:
-    """Clamp a requested output budget to the model's real ceiling.
+def clamp_max_tokens(model: str, max_tokens: int) -> int:
+    """Clamp an explicit output BUDGET to the model's known ceiling.
 
-    An over-large max_tokens is a hard HTTP 400 on Ollama cloud, so this runs
-    on EVERY call rather than trusting the caller (or the config) to be sane.
+    Only ever applied to an explicit budget (e.g. ``complexity.py`` asking for
+    one digit). "Let the model decide" is expressed by OMITTING the key, never
+    by sending a guessed number — see ``max_tokens_param``. A model with no
+    known ceiling is left alone rather than guessed at.
     """
-    requested = DEFAULT_MAX_OUTPUT if max_tokens is None else int(max_tokens)
-    ceiling = MODEL_MAX_OUTPUT.get(model, DEFAULT_MAX_OUTPUT)
+    requested = int(max_tokens)
+    ceiling = MODEL_MAX_OUTPUT.get(model)
+    if ceiling is None:
+        return requested
     return min(requested, ceiling)
+
+
+def max_tokens_param(model: str, max_tokens: int | None) -> dict:
+    """Build the ``max_tokens`` payload fragment — or ``{}`` to omit the key.
+
+    ``None`` means "hold the model's own default", so the key is left out
+    entirely. Verified on Ollama 0.40.17: a request with no ``max_tokens``
+    produced 6115 completion tokens with ``finish_reason: "stop"``, i.e. no
+    truncation. Because a server cannot exceed its own default either,
+    omitting also removes the HTTP 400 that an oversized guessed ceiling
+    causes — the failure mode this table exists to work around.
+
+    An explicit value is a real budget and is clamped to the model's known
+    ceiling when one exists.
+
+    Args:
+        model: API model tag, as sent on the wire.
+        max_tokens: Explicit budget, or ``None`` to defer to the server.
+
+    Returns:
+        ``{}`` when the key must be omitted, else ``{"max_tokens": n}``.
+    """
+    if max_tokens is None:
+        return {}
+    return {"max_tokens": clamp_max_tokens(model, max_tokens)}
 
 
 def _learned_ceiling(msg: str):
@@ -142,7 +170,11 @@ def _should_retry(exc: Exception) -> bool:
     # LiteLLM raises its own exception types; treat rate-limit / connection /
     # timeout as transient.
     try:
-        from litellm.exceptions import APIConnectionError, RateLimitError, Timeout
+        from litellm.exceptions import (  # type: ignore[import-not-found]
+            APIConnectionError,
+            RateLimitError,
+            Timeout,
+        )
         if isinstance(exc, (RateLimitError, APIConnectionError, Timeout)):
             return True
     except ImportError:
@@ -166,6 +198,52 @@ def _backoff_delay(attempt: int, policy: dict, retry_after: float | None) -> flo
         return min(retry_after, policy["max_delay"])
     base = policy["base_delay"] * (2 ** (attempt - 1))
     return min(base + random.uniform(0, base * 0.25), policy["max_delay"])
+
+
+# call_llm returns a plain string by default and the full message dict only when
+# return_message=True. Spelled out as overloads so every caller resolves to a
+# single type: without them, ``str | dict`` leaks into all six call sites and
+# each one looks like a type error even though the runtime contract is exact.
+@overload
+def call_llm(
+    model: str,
+    messages: list,
+    *,
+    config: dict | None = None,
+    ollama_base: str | None = None,
+    stream: bool = False,
+    temperature: float = 0.3,
+    max_tokens: int | None = None,
+    tools: list | None = None,
+    timeout: int = 120,
+    purpose: str = "chat",
+    retry_cfg: dict | None = None,
+    cost: RunCost | None = None,
+    model_rates: dict | None = None,
+    stream_cb=None,
+    return_message: Literal[False] = False,
+) -> str: ...
+
+
+@overload
+def call_llm(
+    model: str,
+    messages: list,
+    *,
+    config: dict | None = None,
+    ollama_base: str | None = None,
+    stream: bool = False,
+    temperature: float = 0.3,
+    max_tokens: int | None = None,
+    tools: list | None = None,
+    timeout: int = 120,
+    purpose: str = "chat",
+    retry_cfg: dict | None = None,
+    cost: RunCost | None = None,
+    model_rates: dict | None = None,
+    stream_cb=None,
+    return_message: Literal[True],
+) -> dict: ...
 
 
 def call_llm(
@@ -202,9 +280,12 @@ def call_llm(
             each streamed chunk. ``phase`` is the ``purpose`` value.
         cost: Optional RunCost accumulator. Populated with token usage.
         model_rates: Optional {input_per_1k, output_per_1k} for cost estimation.
-        max_tokens: Upper bound on output tokens. ``None`` applies a 32768-token
-            safety cap, letting the model use its natural default without
-            unbounded output; an explicit value overrides the cap.
+        max_tokens: Explicit output BUDGET. ``None`` (the default) omits the
+            key entirely so the server applies the model's own default —
+            verified on Ollama 0.40.17 to stop naturally at 6115 tokens
+            rather than truncate. Pass a number only when a short answer is
+            genuinely wanted (e.g. one digit); it is clamped to the model's
+            known ceiling.
         retry_cfg: Optional {max_attempts, base_delay, max_delay}.
         return_message: If True, return the full message dict (including
             ``tool_calls``) instead of just the text content. On failure
@@ -267,8 +348,10 @@ def _call_native(
         "messages": messages,
         "stream": stream,
         "temperature": temperature,
-        "max_tokens": clamp_max_tokens(model, max_tokens),
     }
+    # No stated budget -> omit the key and let the server apply the model's own
+    # default. Verified: no truncation, and no oversized-ceiling HTTP 400.
+    payload.update(max_tokens_param(model, max_tokens))
     if tools:
         payload["tools"] = tools
 
@@ -375,7 +458,7 @@ def _call_via_litellm(
     explicitly so behavior matches the native path regardless of env.
     """
     try:
-        import litellm
+        import litellm  # type: ignore[import-not-found]
     except ImportError:
         raise RuntimeError(
             "litellm not installed; install with: pip install -e .[providers]"
@@ -389,15 +472,18 @@ def _call_via_litellm(
         "api_key": api_key,
         "stream": stream,
         "temperature": temperature,
-        "max_tokens": clamp_max_tokens(model, max_tokens),
         "timeout": timeout,
         "num_retries": 0,  # our own retry policy below
     }
+    # Same rule as the native path: no stated budget -> omit the key.
+    kwargs.update(max_tokens_param(model, max_tokens))
     if tools:
         kwargs["tools"] = tools
 
     last_exc: Exception | None = None
     start = time.time()
+    text = ""
+    msg: dict | None = None
 
     for attempt in range(1, policy["max_attempts"] + 1):
         start = time.time()
@@ -435,7 +521,7 @@ def _call_via_litellm(
                 except Exception:
                     pass  # pricing table may not cover this model
 
-            return msg if return_message else text
+            return msg if (return_message and msg is not None) else text
         except Exception as e:
             last_exc = e
             if not _should_retry(e):

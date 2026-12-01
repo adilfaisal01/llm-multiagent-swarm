@@ -67,7 +67,8 @@ def analyze_question(goal: str, model: str,
         config=config,
         stream=stream_cb is not None,
         temperature=0.2,
-        max_tokens=2048,
+        # No output budget: this returns a JSON array of N strategies plus
+        # skills/mode, and 2048 could truncate it into unparseable JSON.
         timeout=60,
         purpose="preflight",
         retry_cfg=retry_cfg,

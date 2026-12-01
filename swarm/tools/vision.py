@@ -1,9 +1,11 @@
 """Vision tool — read images using a vision-capable model."""
 from __future__ import annotations
+
 import base64
 import os
-from .base import BaseTool
+
 from ..llm import call_llm
+from .base import BaseTool
 
 
 class ReadImage(BaseTool):
@@ -82,7 +84,8 @@ class ReadImage(BaseTool):
                 }
             ],
             temperature=0.1,
-            max_tokens=1024,
+            # No output budget: a detailed image description can exceed 1024
+            # tokens and would otherwise be cut mid-sentence.
             timeout=120,
             purpose="vision",
         )
@@ -90,6 +93,7 @@ class ReadImage(BaseTool):
         if content.startswith("[LLM error"):
             return f"[ReadImage error: {content}]"
         return content.strip() or "(vision model returned empty)"
+
 
 
 TOOLS = [ReadImage()]

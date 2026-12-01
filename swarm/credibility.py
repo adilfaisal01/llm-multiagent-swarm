@@ -92,7 +92,7 @@ def _extract_judgments(text: str) -> list[dict]:
     """Parse the LLM's JSON array, tolerating markdown fences and noise."""
     text = text.strip()
     if text.startswith("```"):
-        lines = [l for l in text.splitlines() if not l.strip().startswith("```")]
+        lines = [line for line in text.splitlines() if not line.strip().startswith("```")]
         text = "\n".join(lines)
     try:
         data = json.loads(text)
@@ -162,7 +162,8 @@ def ai_score_sources(sources: list[dict], *, model: str,
         ],
         config=config,
         temperature=0.2,
-        max_tokens=2048,
+        # No output budget: the judge emits one JSON object per source, so a
+        # fixed 2048 could truncate a large batch. Let the model finish.
         timeout=timeout,
         purpose="credibility",
         retry_cfg=retry_cfg,

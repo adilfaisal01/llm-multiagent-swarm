@@ -232,11 +232,10 @@ def compose_strategies(
         config=config,
         stream=stream_cb is not None,
         temperature=0.2,
-        # Briefs are long by nature; 2048 truncated a 3-worker batch and 4096
-        # still truncated a 5-worker batch mid-JSON (both verified). The model
-        # inherits SAFETY_CAP, so 8192 has room and clamp_max_tokens still
-        # applies the model's own ceiling.
-        max_tokens=8192,
+        # No output budget: 2048 truncated a 3-worker batch mid-JSON and 4096
+        # still truncated a 5-worker batch (both verified). Omitting the key lets
+        # the server's own default apply — measured at 6115 tokens with
+        # finish_reason "stop", so long briefs finish instead of being cut.
         timeout=60,
         purpose="briefing",
         retry_cfg=retry_cfg,

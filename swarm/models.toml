@@ -1,0 +1,98 @@
+# Declarative model metadata — the single owner of model FACT.
+#
+# Scope is deliberately NARROW: this file holds only what a model IS
+# (ceiling, context, cost, capabilities). Composition — which alias maps to
+# which tag, who is on the team, which provider base URL — stays in
+# swarm_config.json. One owner per fact, so nothing can drift silently.
+#
+# An unlisted tag is NOT an error. A model with no row simply omits
+# max_tokens and the server applies the model's own default, which is the
+# safe choice: a guessed ceiling is a hard HTTP 400 that returns nothing.
+#
+# This file is read-only at runtime (tomllib is read-only). Ceilings learned
+# from a 400 are cached in memory for the life of the process, never written
+# back here.
+
+[defaults]
+# Omit max_tokens entirely unless a caller states a real budget.
+omit_max_tokens = true
+
+
+# --- Known hard ceilings -------------------------------------------------
+# Measured by probing each tag at 131072 then 262144 and reading the API's
+# own rejection message. A cap above these is a hard HTTP 400 producing
+# NOTHING, which is why they are recorded rather than guessed.
+
+[models."deepseek-v4-pro:cloud"]
+provider = "ollama"
+max_output = 65536
+capabilities = ["tools", "streaming"]
+
+[models."nemotron-3-super:cloud"]
+provider = "ollama"
+max_output = 65536
+capabilities = ["tools", "streaming"]
+
+[models."mimo-v2.6-pro:cloud"]
+provider = "ollama"
+max_output = 131072
+capabilities = ["tools", "streaming"]
+
+[models."mimo-v2.6-flash:cloud"]
+provider = "ollama"
+max_output = 131072
+capabilities = ["tools", "streaming"]
+
+[models."glm-5.2:cloud"]
+provider = "ollama"
+max_output = 131072
+capabilities = ["tools", "streaming"]
+
+[models."minimax-m3:cloud"]
+provider = "ollama"
+max_output = 131072
+capabilities = ["tools", "streaming"]
+
+[models."gpt-oss:120b-cloud"]
+provider = "ollama"
+max_output = 131072
+capabilities = ["tools", "streaming"]
+
+
+# --- Measured with no practical ceiling ----------------------------------
+# Verified to accept 262144 without complaint, so no max_output is recorded:
+# leaving it unset means an explicit budget is NOT clamped, and an omitted
+# budget lets the server decide. Recorded here only so the model has an owner.
+
+[models."deepseek-v4.1-flash:cloud"]
+provider = "ollama"
+context_length = 1048576
+capabilities = ["tools", "streaming"]
+
+[models."gemma4:31b-cloud"]
+provider = "ollama"
+capabilities = ["tools", "streaming", "vision"]
+
+[models."glm-5.3-flash:cloud"]
+provider = "ollama"
+capabilities = ["tools", "streaming"]
+
+[models."kimi-k2.6:cloud"]
+provider = "ollama"
+capabilities = ["tools", "streaming"]
+
+[models."kimi-k3:cloud"]
+provider = "ollama"
+capabilities = ["tools", "streaming"]
+
+
+# --- Example row for a provider that REQUIRES the key --------------------
+# Some providers (Anthropic's native Messages API, for one) reject a request
+# that has no max_tokens. Such a row must set requires_max_tokens = true AND
+# a max_output; the loader refuses the combination otherwise.
+
+# [models."anthropic/claude-3-5-sonnet"]
+# provider = "anthropic"
+# requires_max_tokens = true
+# max_output = 8192
+# capabilities = ["tools", "vision"]

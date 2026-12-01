@@ -5,12 +5,18 @@ Workers get tool bundles assigned by preflight based on the question.
 """
 
 from __future__ import annotations
+
 import json
 import time
 
 from .llm import call_llm
 from .prompts import render_prompt
 from .tools import get_registry
+
+
+def _noop_progress(*_args) -> None:
+    """Default progress sink, so callers never need a null guard."""
+    return None
 
 
 def run_worker(
@@ -43,7 +49,7 @@ def run_worker(
     if fallback_models is None:
         fallback_models = []
     if progress is None:
-        progress = lambda *_: None
+        progress = _noop_progress
 
     # Load the tool registry and get bundle-specific tools
     registry = get_registry()
@@ -181,11 +187,9 @@ def run_worker(
                 ],
                 config=config,
                 temperature=0.3,
-                # 1024 capped the last-resort answer at ~750 words, which is
-                # thinner than the report it replaces. 8192 is generous for a
-                # fallback while still bounded (None would allow the full
-                # per-model ceiling on a path that runs after a failure).
-                max_tokens=8192,
+                # No output budget: 1024 capped the last-resort answer at ~750
+                # words, thinner than the report it replaces, and 8192 was still
+                # a guess. Omitting applies the server default and lets it finish.
                 timeout=60,
                 purpose="worker_fallback",
                 retry_cfg=retry_cfg,
