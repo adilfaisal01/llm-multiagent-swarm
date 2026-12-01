@@ -128,6 +128,41 @@ integer and not normalized to 0–1. Round it, map 0..4 → 1..5, then clamp int
 the recipe's `n_min`/`n_max`. Answers are scored independently against the same
 `state`; they are not chained.
 
+## The briefing layer (`swarm/briefing.py`)
+
+Two layers, split on purpose:
+
+| Layer | Model call | Guarantee |
+| --- | --- | --- |
+| `compose_briefing(plan)` | none | exactly N briefs; angles are the recipe's first N, verbatim |
+| `compose_strategies(plan, model=…)` | one `call_llm` (`prompts/strategies.md`) | the model refines each brief; the plan still wins on every count |
+
+`_reconcile()` imposes the work order after parsing, so a model that overreaches
+is ignored rather than obeyed:
+
+- **exactly `plan.num_workers`** strategies — a 5-entry reply to a 2-worker plan
+yields 2, never 5;
+- **`angle` always comes from the recipe**, never the model's invention;
+- `worker_name` is always `Worker <n>`;
+- any `bundle` / `skill` / `tools` / `mode` key the model emits is **dropped** —
+it cannot reassign the team;
+- a model or JSON failure returns `compose_briefing(plan)` unchanged, so a dead
+briefing degrades to a generic plan instead of aborting the run.
+
+Live verification (5 plans, `deepseek-v4.1-flash:cloud`): 2/2, 3/3, 4/4, 5/5,
+5/5 briefs refined beyond the generic fallback; ~1.2–2.1k tokens per briefing.
+
+### Lesson: the output cap silently ate paid replies
+
+`max_tokens=2048` truncated a **3-worker** batch mid-string inside Worker 3's
+`search_plan`, producing invalid JSON — which `_extract_json` rejected, so the
+run fell back to generic briefs *after paying for the call*. Raising to 4096
+still truncated a **5-worker** batch. The fix was threefold: `max_tokens=8192`
+(the model inherits `SAFETY_CAP`), a brevity rule in the prompt (~60 words per
+plan), and a `_salvage_strategies()` last resort that recovers every **complete**
+flat entry from a truncated reply. Result: 5/5 refined, and total tokens for the
+five-run sweep dropped from 4771 to 2132 for the 5-worker case alone.
+
 ## Fixed / dynamic / removed
 
 | | What | Where |
@@ -234,6 +269,110 @@ case.
    `ref` is useful for Ollama support.
 6. **Criteria limits are hard:** `score` 2–10 levels (5 is right for the rubric),
    `choice` 2–255 options (7 menu items is fine).
+7. **The `score` is not repeatable.** The same goal ("Impact of quantum
+   computing on cryptography") returned **2.0998** on one call and **2.6692** on
+   another — one level apart. Treat a single call's score as a sample, not a
+   constant: tests must assert a *range* (and that N is inside the recipe's
+   `n_min`/`n_max`), never an exact N. A live smoke test comparing two goals
+   still works because the axes differ by more than the noise.
+
+### Client built against these findings
+
+`swarm/systemone.py` implements `systemone_decide(state, questions, *, model,
+config, timeout, retry_cfg, cost, model_rates) -> (answers, usage)`, plus
+`choice_question` / `score_question` / `noul_question` builders that validate
+limits locally (so a bad schema fails before HTTP), `score_level()` doing
+`floor(score + 0.5)` with clamping, `systemone_url()` handling both
+`/v1`-suffixed and bare bases, and `SystemOneError` carrying `status` + `ref`.
+It reuses `llm.py`'s `_retry_policy` / `_should_retry` / `_backoff_delay`, keeps
+the core stdlib-only, and refuses non-HTTP URL schemes before opening a socket.
+Cost accounting records input tokens only (`output_tokens` is always 0).
+
+## Open: should Clef decide the execution mode?
+
+Undecided (2026-11-30). Material for the decision, from the wire and the code.
+
+### The `noul` signal is clean (verified)
+
+| Goal | `noul` = P(true) | truth |
+| --- | --- | --- |
+| Review this file: bugs, security, style | 0.1981 | independent |
+| What is the capital of France? | 0.0215 | independent |
+| Find Tokyo's population, then compute doubling | 0.9710 | chained |
+| Read results.csv, then compute YoY growth | 0.9830 | chained |
+| Read the numbers in this chart, then sum them | 0.9222 | chained |
+
+Separated 0.02–0.20 vs 0.92–0.98 — far sharper than the difficulty score.
+**Trap:** `noul` is a float probability, not a boolean, and the answer carries
+only `{"type", "noul"}` — no `probabilities`, no `confidence`. So
+`bool(answer["noul"])` is wrong (`bool(0.1981) is True`); it must be `> 0.5`.
+
+### What `pipeline` actually costs today (read from the code)
+
+`_run_workers_pipeline` is a plain `for` loop calling `run_worker` inline —
+**fully serial, every worker one at a time**, regardless of `depends_on`.
+Concurrency exists only in `_run_workers_parallel` (`ThreadPoolExecutor`, capped
+at 5). Other constraints in the runner:
+
+- `depends_on[i]` is **one parent int**, not a list. **Fan-in is not
+expressible** ("depends on 0 and 1"); a list would break `dep in completed`.
+  The graph vocabulary is linear chain, fan-out from one root, or a forest.
+- The previous worker's output is injected **truncated to 3000 chars**.
+- The runner **mutates** `w["prompt"]` when injecting.
+
+So the false-positive cost is **~N× wall time** (5 workers → roughly 5× slower),
+not a mild slowdown. It is still *correct* — just serial and context-polluted.
+The false-negative cost (parallel on a chained task) is a worker computing on
+data it never received, i.e. fabricated numbers.
+
+### The three framings
+
+| Framing | What changes | Cost / risk |
+| --- | --- | --- |
+| Recipe owns mode (today) | nothing | chained tasks inside a parallel recipe stay parallel — the status quo risk |
+| Recipe `mode_policy` + one-way gate | a `noul > 0.5` upgrade for `flexible` recipes via a linear-chain template | bounded by policy, symmetric with `n_min`/`n_max`; needs the chain template decided |
+| Clef decides freely | mode + deps from the model | can serialize independent lenses (~N× wall time) or parallelize a chain |
+
+`mode_policy` bounds flow exactly the way `n_min`/`n_max` bounds N — one guardrail
+for size, one for shape.
+
+**Decided and implemented (2026-11-30):** a one-way upgrade at
+`SEQUENCE_THRESHOLD = 0.667` — if `sequence > 0.667` a **parallel** recipe runs
+as a pipeline over a **strict linear chain** (`depends_on = (None, 0, 1, …)`).
+Never the reverse: a pipeline recipe downgraded to parallel loses its chain and
+downstream workers would compute on data they never received. The threshold is
+checked as a float (`noul` is a probability, not a boolean).
+
+Live behaviour of `route()` on this box (7 recipes, `clef:27b-cloud`):
+
+| Goal | recipe | N | mode | seq |
+| --- | --- | --- | --- | --- |
+| What is the capital of France? | `quick_lookup` | 1 | parallel | 0.077 |
+| Impact of quantum computing on cryptography | `standard_research` | 3 | parallel | 0.168 |
+| Review this Python file for bugs/security/style | `code_review` | 3 | parallel | 0.230 |
+| Is the industrial revolution a disaster for humanity? | `debate` | 4 | parallel | 0.228 |
+| Find Tokyo's population, then compute doubling | `data_pipeline` | 2 | pipeline | 0.960 |
+| Read results.csv, then compute YoY growth | `data_pipeline` | 2 | pipeline | 0.969 |
+| Review this file **and then write the corrected version** | `code_review` | 3 | **pipeline** | 0.869 |
+| Research solid-state batteries, **then** estimate price parity | `standard_research` | 4 | **pipeline** | 0.774 |
+| Compare three vector DBs, **then** recommend one | `standard_research` | 3 | **pipeline** | 0.712 |
+| Is nuclear power safe? **Then explain** waste storage | `standard_research` | 4 | parallel | 0.322 |
+
+Note the last two rows: "then **recommend**" flipped (0.714) while "then
+**explain**" did not (0.322). The threshold separates dependent chaining from
+merely additive follow-ups — the subtle distinction it needs to make.
+
+### Limitation found while testing: the flip keeps the parallel angles
+
+Upgrading to pipeline changes **control flow but not the angle pool**. A
+`code_review` batch flipped by "then write the corrected version" still pipes
+`correctness → security → performance`, so the third worker reviews performance
+instead of writing the fix. The chain passes context down correctly, but the
+lenses were designed for parallel use.
+
+Minimal fix if it bites: an optional per-recipe `chain_angles` pool used only
+when the mode was upgraded (e.g. `code_review`: `correctness → security →
+fix`). Tracked in the ledger; not implemented.
 
 ## Decided: the delivery contract
 
