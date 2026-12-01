@@ -290,6 +290,63 @@ It reuses `llm.py`'s `_retry_policy` / `_should_retry` / `_backoff_delay`, keeps
 the core stdlib-only, and refuses non-HTTP URL schemes before opening a socket.
 Cost accounting records input tokens only (`output_tokens` is always 0).
 
+## Verified across workloads (2026-11-30)
+
+Thirteen goals spanning the repo's own chaos-monkey strings, both benchmark
+questions, and one synthetic goal per recipe. One Clef call each, **4.3 s** total.
+
+| Workload | Recipe | N | Mode | Lvl | seq | Artifact |
+| --- | --- | --- | --- | --- | --- | --- |
+| `test` (meaningless) | house_blend | 2 | parallel | 2 | 0.215 | research_md |
+| What is 2+2? | quick_lookup | 1 | parallel | 1 | 0.204 | research_md |
+| Speed of light | quick_lookup | 1 | parallel | 1 | 0.079 | research_md |
+| Emoji / Japanese | standard_research | 2 | parallel | 2 | 0.219 | research_md |
+| SQL-injection string | standard_research | 2 | parallel | 2 | 0.289 | research_md |
+| Long rare-earth report | standard_research | 4 | parallel | 4 | 0.186 | research_md |
+| Capital of France | quick_lookup | 1 | parallel | 1 | 0.077 | research_md |
+| Industrial-revolution claim | debate | 4 | parallel | 4 | 0.175 | research_md |
+| Quantum vs cryptography | standard_research | 3 | parallel | 3 | 0.238 | research_md |
+| Review a Python file | code_review | 3 | pipeline | 3 | 0.869 | review_findings |
+| Tokyo doubling (chained) | data_pipeline | 3 | pipeline | 3 | 0.953 | analysis_md |
+| Read a CSV and chart | data_pipeline | 2 | pipeline | 2 | 0.940 | analysis_md |
+| 2024 Nobel in Physics | quick_lookup | 1 | parallel | 1 | 0.110 | research_md |
+
+What this shows:
+
+- **Five distinct recipes** were selected, not one default, and `N` ranged 1–4
+  with difficulty.
+- **The thermometer separates cleanly**: every `parallel` decision had
+  `seq ≤ 0.289`, every `pipeline` decision `seq ≥ 0.869`. `0.667` sits in an
+  empty band in this sample.
+- **Adversarial input is handled as content, not failure.** A SQL-injection
+  string and an emoji/unicode goal both routed to `standard_research`; the
+  meaningless `test` fell to `house_blend`. Empty and malformed input are
+  rejected before routing ever happens.
+- **`noul` is wording-sensitive.** "…and then write the corrected version"
+  returned `seq 0.869` (pipeline); the near-identical "…and then say what you
+  would fix" returned `0.436` (parallel) on a different call. Same class of
+  work, different mode — a deliberate consequence of thresholding one
+  probabilistic signal, and the reason the mode is a *hint*, not a guarantee.
+
+### Delivery verified per recipe (live, not mocked)
+
+| Recipe | Artifact written | Citations |
+| --- | --- | --- |
+| standard_research | `swarm_*.md` | `## Sources` + 11/20 `[N]` |
+| code_review | `review_*.md` | **none** — SEV1–SEV4 table only |
+| data_pipeline | `report_*.md` | none (skill has no web tool, so 0 sources) |
+
+The `code_review` run also demonstrated the loop closing: it read
+`swarm/renderers.py` and flagged a **stale docstring** in that very file, which
+was then corrected.
+
+### The real limiter is not the router
+
+Across three full runs, **one or two of three workers** burned all five tool
+rounds and emitted only a preamble (<500 chars), so synthesis ran on fewer
+sources than the header advertises. The router's decisions were correct every
+time; worker completion is the weak link.
+
 ## Open: should Clef decide the execution mode?
 
 Undecided (2026-11-30). Material for the decision, from the wire and the code.

@@ -11,7 +11,7 @@ import os
 import sys
 
 from . import config as cfg
-from .complexity import estimate_complexity
+from .llm import RunCost
 from .orchestrator import orchestrate
 
 
@@ -20,6 +20,7 @@ def run_swarm(
     *,
     workers: int | None = None,
     auto: bool = False,
+    router: bool = False,
     mix: bool = False,
     model: str | None = None,
     angle: str | None = None,
@@ -41,7 +42,11 @@ def run_swarm(
     Args:
         goal: Research question.
         workers: Number of workers (1-5). If None and auto=False, defaults to 3.
-        auto: Auto-estimate worker count from query complexity.
+        auto: Let Clef order and size the batch (implies ``router``).
+        router: Route through ``swarm.router.route()`` — one System One call
+            decides the recipe (skill/tools), the difficulty (worker count) and
+            the execution mode. Off by default; also settable as ``use_router``
+            in config.
         mix: Use mixed models (Vera/Cyrus/Romy/Ash/Zara).
         model: Model for uniform mode (ignored if mix=True).
         angle: Optional top-level angle prepended to all workers.
@@ -118,12 +123,42 @@ def run_swarm(
         sys.exit(1)
 
     # Determine worker count
-    if workers is not None:
-        num_workers = min(max(workers, 1), 5)
-    elif auto:
-        est_model = defaults["worker_models"].get("deepseek", "deepseek-v4-flash:cloud")
-        num_workers = estimate_complexity(goal, model=est_model, config=loaded_config)
-        print(f"  [AUTO] Estimated complexity: {num_workers}/5 workers (model: {est_model.split(':')[0]})", file=sys.stderr)
+    explicit_workers = None if workers is None else min(max(workers, 1), 5)
+
+    # The router owns the triad: recipe (skill/tools) + difficulty (N) + mode.
+    # --auto is the historical spelling of "let the decider size the batch", so
+    # it now implies the router rather than a second, separate LLM estimate.
+    use_router = bool(router or auto or (loaded_config or {}).get("use_router"))
+    cost = RunCost()
+    work_plan = None
+
+    if use_router:
+        from .router import route
+
+        work_plan = route(
+            goal,
+            config=loaded_config,
+            model=(loaded_config or {}).get("router_model"),
+            cost=cost,
+            model_rates=defaults["model_costs"],
+            retry_cfg=defaults["retry"],
+        )
+        if explicit_workers is not None and explicit_workers != work_plan.num_workers:
+            # An explicit --workers is user intent, so it wins — but the plan
+            # must carry it too, or the briefs and the batch would disagree.
+            from dataclasses import replace
+
+            routed_n = work_plan.num_workers
+            work_plan = replace(work_plan, num_workers=explicit_workers)
+            print(f"  [ROUTER] --workers {explicit_workers} overrides the routed "
+                  f"N={routed_n} (difficulty {work_plan.difficulty_level}/5)",
+                  file=sys.stderr)
+        num_workers = work_plan.num_workers
+        print(f"  [ROUTER] {work_plan.recipe.name} → N={num_workers} ({work_plan.mode}) "
+              f"difficulty={work_plan.difficulty_level}/5 seq={work_plan.sequence:.3f} "
+              f"answer={work_plan.answer_type} source={work_plan.source}", file=sys.stderr)
+    elif explicit_workers is not None:
+        num_workers = explicit_workers
     elif skill_team:
         # Skill ships a team — default to the full team size (concurrency is
         # capped at 5 in the orchestrator; extra workers queue up).
@@ -166,6 +201,8 @@ def run_swarm(
         model_costs=defaults["model_costs"],
         ai_credibility=ai_credibility,
         report=report,
+        work_plan=work_plan,
+        cost=cost,
     )
 
     return result

@@ -1,5 +1,7 @@
 {
   "use_litellm": false,
+  "use_router": false,
+  "router_model": "clef:27b-cloud",
   "providers": {
     "ollama": {
       "base_url": "http://localhost:11434/v1"

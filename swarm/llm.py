@@ -361,9 +361,9 @@ def _call_native(
                     text = _read_stream(resp, stream_cb, purpose)
                 else:
                     result = json.loads(resp.read())
-                    if return_message:
-                        return result["choices"][0]["message"]
-                    text = result["choices"][0]["message"].get("content", "") or ""
+                    # Account usage BEFORE any early return: worker tool rounds
+                    # pass return_message=True, and returning first made every
+                    # one of those calls invisible to RunCost.
                     if cost is not None:
                         usage = result.get("usage", {})
                         cost.add(
@@ -372,6 +372,10 @@ def _call_native(
                             seconds=time.time() - start,
                             rates=model_rates,
                         )
+                    message = result["choices"][0]["message"]
+                    if return_message:
+                        return message
+                    text = message.get("content", "") or ""
                 return text
         except Exception as e:
             last_exc = e

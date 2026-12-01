@@ -515,6 +515,11 @@ def _assemble(goal: str, recipe: Recipe, *, difficulty_level: int,
         depends_on=depends_on,
         answer_type=answer_type,
         sequence=sequence,
+        # ``difficulty_level`` is derived from this score, so record it here or
+        # the property would disagree with the level the batch was sized from
+        # (the fallback plan would claim level 1 while running 3 workers).
+        # ``route()`` overlays the model's real score over this afterwards.
+        difficulty_score=float(difficulty_level - 1),
         source=source,
         model=model,
     )

@@ -259,9 +259,15 @@ class SwarmTUI(App):
             research_mode = payload.get("research_mode", "objective")
             skills = payload.get("skills", payload.get("bundles", []))
             emoji = "🎭" if research_mode == "subjective" else "🔬"
-            chat.add_system(
-                f"Preflight done — mode: {mode}, research: {research_mode} {emoji}, skills: {', '.join(skills)}"
-            )
+            line = (f"Preflight done — mode: {mode}, research: {research_mode} {emoji}, "
+                    f"skills: {', '.join(skills)}")
+            recipe = payload.get("recipe")
+            if recipe:
+                # The router path: name the recipe and the decision it made,
+                # so the batch size is never an unexplained number.
+                line += (f" | recipe: {recipe} → N={payload.get('num_workers')}"
+                         f" (difficulty {payload.get('difficulty_level')}/5)")
+            chat.add_system(line)
         elif event == "worker_start":
             grid.update_worker(
                 payload["worker_id"],

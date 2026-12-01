@@ -19,7 +19,7 @@ def print_summary(result: dict, *, file=None):
     synthesis = result.get("synthesis", "")
     if synthesis and not synthesis.startswith("[Synthesis error"):
         print(f"\n{'─'*55}", file=out)
-        print(f"  🎯 ORCHESTRATOR'S TAKE", file=out)
+        print("  🎯 ORCHESTRATOR'S TAKE", file=out)
         print(f"{'─'*55}", file=out)
         print(f"  {synthesis[:1200]}", file=out)
         if len(synthesis) > 1200:
@@ -38,7 +38,7 @@ def print_summary(result: dict, *, file=None):
             print(f"  ... ({len(w['response'])} chars total)", file=out)
 
     print(f"\n{'─'*55}", file=out)
-    print(f"  Swarm done! I'll synthesize these into a unified take.", file=out)
+    print("  Swarm done! I'll synthesize these into a unified take.", file=out)
     print(f"{'─'*55}", file=out)
 
     # Show scratchpad summary
@@ -171,6 +171,51 @@ def save_report(result: dict, goal: str, filepath: str | Path | None = None) -> 
             f.write(f"{synthesis}\n")
         else:
             f.write("*(No synthesis produced.)*\n")
+
+    return str(filepath)
+
+
+def save_review(result: dict, goal: str, filepath: str | Path | None = None) -> str:
+    """Save a prioritized code-review artifact: the SEV1-SEV4 findings table.
+
+    Used when a recipe's artifact hint is ``review_findings``. That shape's
+    synthesis is already a findings table with no source list, so this writer
+    deliberately emits no ``## Sources`` section and no citation block — a
+    review has no sources to cite, and pretending otherwise would be noise.
+
+    Args:
+        result: The swarm result dict from run_swarm().
+        goal: The original request (used for filename and title).
+        filepath: Optional explicit path. Auto-generated if not provided.
+
+    Returns:
+        The path to the saved file.
+    """
+    if not filepath:
+        OUTPUT_DIR.mkdir(exist_ok=True)
+        safe_name = re.sub(r'[^a-zA-Z0-9]+', '_', goal.strip()[:60]).strip('_')
+        if not safe_name:
+            safe_name = "swarm_review"
+        filepath = OUTPUT_DIR / f"review_{safe_name}_{int(time.time())}.md"
+
+    plan = result.get("work_plan") or {}
+    synthesis = result.get("synthesis", "")
+    lines = [
+        f"# Code Review: {goal}",
+        "",
+        f"**Date:** {time.strftime('%Y-%m-%d %H:%M:%S')}  ",
+        f"**Wall time:** {result['wall_time_s']}s  ",
+        f"**Workers:** {result['num_workers']}  ",
+        f"**Models:** {', '.join(result['models'])}  ",
+    ]
+    if plan.get("recipe"):
+        lines.append(f"**Recipe:** {plan['recipe']} | **Mode:** {plan.get('mode', '-')}")
+    lines.append("")
+    if synthesis and not synthesis.startswith("[Synthesis error"):
+        lines.append(synthesis)
+    else:
+        lines.append("*(No findings produced.)*")
+    Path(filepath).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     return str(filepath)
 

@@ -10,7 +10,6 @@ post-processor validates the markers, drops any that don't resolve to a
 real source, and appends a numbered ``## Sources`` section.
 """
 
-import json
 import re
 
 from .llm import call_llm
@@ -90,7 +89,8 @@ def _append_sources_section(text: str, citations: list) -> str:
 def synthesize(goal: str, result: dict, model: str,
                config: dict | None = None,
                credible_domains: tuple = (".gov", ".edu", ".mil"),
-               stream_cb=None, report: bool = False) -> dict:
+               stream_cb=None, report: bool = False,
+               synthesis_shape: str = "cited_answer") -> dict:
     """Have the orchestrator model synthesize all worker findings into one answer.
 
     Args:
@@ -102,6 +102,10 @@ def synthesize(goal: str, result: dict, model: str,
         stream_cb: Optional callable(chunk, phase) for streaming synthesis.
         report: If True, use the structured report synthesis prompt instead of
             the analytical take.
+        synthesis_shape: What kind of final artifact to produce. ``cited_answer``
+            keeps the ``[N]`` / Sources path. ``prioritized_review`` writes a
+            SEV1-SEV4 findings table with no citations. ``none`` returns empty
+            (the orchestrator normally skips the call entirely).
 
     Returns:
         A dict with keys:
@@ -137,24 +141,55 @@ def synthesize(goal: str, result: dict, model: str,
     source_section = _build_source_section(sp, credible_domains)
 
     research_mode = result.get("research_mode", "objective")
-    if report:
-        synthesis_instructions = render_prompt("synthesis_report")
+    review_shape = synthesis_shape == "prioritized_review"
+    if synthesis_shape == "none":
+        return {
+            "synthesis": "",
+            "citations": [],
+            "sources_used": 0,
+            "sources_total": len(sources),
+        }
+    if review_shape:
+        # A review is about defects, not sourcing: no source list is offered and
+        # no citations are extracted, so the artifact cannot carry [N] markers.
+        # This prompt stands alone (it embeds the reports and asks for the
+        # table), so it is not nested inside synthesis.md.
+        source_section = ""
+        prompt = render_prompt(
+            "synthesis_review",
+            goal=goal,
+            research_mode=research_mode.upper(),
+            num_workers=result["num_workers"],
+            worker_section=worker_section,
+            findings_section=findings_section,
+            synthesis_instructions="",
+        )
     else:
-        synthesis_instructions = render_prompt(f"synthesis_{research_mode}")
+        if report:
+            synthesis_instructions = render_prompt("synthesis_report")
+        else:
+            synthesis_instructions = render_prompt(f"synthesis_{research_mode}")
 
-    prompt = render_prompt(
-        "synthesis",
-        goal=goal,
-        research_mode=research_mode.upper(),
-        num_workers=result['num_workers'],
-        worker_section=worker_section,
-        findings_section=findings_section,
-        source_section=source_section,
-        synthesis_instructions=synthesis_instructions,
+        prompt = render_prompt(
+            "synthesis",
+            goal=goal,
+            research_mode=research_mode.upper(),
+            num_workers=result['num_workers'],
+            worker_section=worker_section,
+            findings_section=findings_section,
+            source_section=source_section,
+            synthesis_instructions=synthesis_instructions,
+        )
+
+    system_prompt = (
+        "You are a code review synthesizer. You read multiple reviews of the same "
+        "code and merge them into one prioritized findings table."
+        if review_shape else
+        "You are a research synthesis expert. You read multiple reports on the same "
+        "topic and produce a unified, insightful analysis."
     )
-
     messages = [
-        {"role": "system", "content": "You are a research synthesis expert. You read multiple reports on the same topic and produce a unified, insightful analysis."},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": prompt},
     ]
 
@@ -168,9 +203,20 @@ def synthesize(goal: str, result: dict, model: str,
         stream_cb=stream_cb,
     )
 
-    if text.startswith("[LLM error") or text.startswith("[Synthesis error"):
+    if text.startswith(("[LLM error", "[Synthesis error")):
         return {
             "synthesis": f"[Synthesis error: {text}]",
+            "citations": [],
+            "sources_used": 0,
+            "sources_total": len(sources),
+        }
+
+    if review_shape:
+        # Strip any [N] the model invented: this recipe has no source list, so a
+        # marker can only be hallucinated.
+        cleaned_review = _CITE_RE.sub("", text)
+        return {
+            "synthesis": cleaned_review,
             "citations": [],
             "sources_used": 0,
             "sources_total": len(sources),

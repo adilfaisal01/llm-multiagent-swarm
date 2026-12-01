@@ -13,8 +13,24 @@ As a library:
 import argparse
 import sys
 
-from .output import format_json, print_summary, save_markdown, save_report
+from .output import format_json, print_summary, save_markdown, save_report, save_review
+from .renderers import renderer_name, supported
 from .runner import run_swarm
+
+
+def _write_artifact(name: str | None, result: dict, goal: str) -> str:
+    """Write the result using the named renderer and return the saved path.
+
+    An explicit if-chain rather than a ``globals()`` lookup: the module-level
+    names are resolved at call time, so a patched writer (the test suite
+    replaces ``swarm.__main__.save_markdown``) is still the one that runs.
+    Unknown or absent names fall back to the full research dump.
+    """
+    if name == "save_report":
+        return save_report(result, goal)
+    if name == "save_review":
+        return save_review(result, goal)
+    return save_markdown(result, goal)
 
 
 def main(argv=None):
@@ -35,7 +51,11 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=None,
                     help="Number of workers (default: 3, or auto-estimated with --auto)")
     ap.add_argument("--auto", action="store_true",
-                    help="Auto-estimate worker count based on query complexity")
+                    help="Let the Clef router order and size the batch (implies --router)")
+    ap.add_argument("--router", action="store_true",
+                    help="Route through the System One work menu: one Clef call decides recipe, worker count and mode")
+    ap.add_argument("--format", default=None,
+                    help="Override the output artifact: research_md | analysis_md | review_findings")
     ap.add_argument("--model", default=None,
                     help="Model for uniform mode")
     ap.add_argument("--mix", action="store_true",
@@ -74,6 +94,7 @@ def main(argv=None):
         goal=goal,
         workers=args.workers,
         auto=args.auto,
+        router=args.router,
         mix=args.mix,
         model=args.model,
         angle=args.angle,
@@ -91,11 +112,19 @@ def main(argv=None):
     else:
         # Human-readable goes to stdout
         print_summary(result)
-        # Auto-save to markdown (report mode writes a clean report, else the full dump)
-        if args.report:
-            filepath = save_report(result, result["goal"])
-        else:
-            filepath = save_markdown(result, result["goal"])
+        # The recipe proposes an artifact; --format overrides it; --report is the
+        # historical spelling of "analysis_md".
+        artifact = args.format or (
+            "analysis_md" if args.report else (result.get("artifact") or "research_md")
+        )
+        name = renderer_name(artifact)
+        if name is None:
+            print(f"  [WARN] unknown --format {artifact!r}; expected one of "
+                  f"{', '.join(supported())}", file=sys.stderr)
+            name = renderer_name(None)
+        # Resolve through this module's names so the writer stays patchable
+        # (tests replace swarm.__main__.save_markdown).
+        filepath = _write_artifact(name, result, result["goal"])
         print(f"\n  💾 Saved to {filepath}")
 
 
